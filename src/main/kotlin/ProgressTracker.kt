@@ -33,32 +33,48 @@ class ProgressTracker(private val chunks: List<Chunk>) {
             chunkProgress.values.sumOf { it.downloaded }
         }
     }
-}
 
-fun displayChunksProgress(tracker: ProgressTracker, totalSize: Long) {
-    runBlocking {
-        val chunksProgress = tracker.getAllProgress()
-
-        // Очищаем предыдущий вывод (поднимаем курсор на количество строк + 2)
-        repeat(chunksProgress.size + 3) {
-            print("\u001B[1A") // Вверх на одну строку
-            print("\u001B[0K") // Очистить строку
+    suspend fun resetChunk(chunkId: Int) {
+        mutex.withLock {
+            chunkProgress[chunkId]?.downloaded = 0L
         }
+    }
 
-        println("\n=== Прогресс загрузки по чанкам ===")
-
-        chunksProgress.forEach { progress ->
-            val percent = if (progress.total > 0) {
-                progress.downloaded * 100.0 / progress.total
-            } else 0.0
-
-            println("Чанк ${progress.id}: ${String.format("%5.1f", percent)}%% | ${formatSize(progress.downloaded)} / ${formatSize(progress.total)}")
+    suspend fun getChunkDownloaded(chunkId: Int): Long {
+        return mutex.withLock {
+            chunkProgress[chunkId]?.downloaded ?: 0L
         }
-
-        val totalDownloaded = tracker.getTotalDownloaded()
-        val totalPercent = totalDownloaded * 100.0 / totalSize
-
-        println("─".repeat(50))
-        println("ОБЩИЙ:  ${String.format("%5.1f", totalPercent)}%% | ${formatSize(totalDownloaded)} / ${formatSize(totalSize)}")
     }
 }
+
+private var firstDisplay = true
+suspend fun displayChunksProgress(tracker: ProgressTracker, totalSize: Long) {
+
+    val chunksProgress = tracker.getAllProgress()
+
+    // Очищаем предыдущий вывод (поднимаем курсор на количество строк + 2)
+    if (!firstDisplay) {
+        repeat(chunksProgress.size + 3) {
+            print("\u001B[1A")
+            print("\u001B[0K")
+        }
+    }
+    firstDisplay = false
+
+    println("\n=== Прогресс загрузки по чанкам ===")
+
+    chunksProgress.forEach { progress ->
+        val percent = if (progress.total > 0) {
+            progress.downloaded * 100.0 / progress.total
+        } else 0.0
+
+        println("Чанк ${progress.id}: ${String.format("%5.1f", percent)}% | ${formatSize(progress.downloaded)} / ${formatSize(progress.total)}")
+    }
+
+    val totalDownloaded = tracker.getTotalDownloaded()
+    val totalPercent = totalDownloaded * 100.0 / totalSize
+
+    println("─".repeat(50))
+    println("ОБЩИЙ:  ${String.format("%5.1f", totalPercent)}% | ${formatSize(totalDownloaded)} / ${formatSize(totalSize)}")
+}
+

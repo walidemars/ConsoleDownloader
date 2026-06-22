@@ -1,5 +1,6 @@
 import io.ktor.client.*
 import io.ktor.client.engine.cio.*
+import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.request.*
 import io.ktor.client.statement.*
 import io.ktor.http.*
@@ -51,9 +52,16 @@ fun main() = runBlocking {
 suspend fun downloadFile(url: String, threadCount: Int) {
     println("Начинаем загрузку: $url")
     println("Количество потоков: $threadCount")
-
-    val client = HttpClient(CIO)
-    val startTime = System.currentTimeMillis()
+    val client = HttpClient(CIO) {
+        engine {
+            requestTimeout = 0 // 0 = без таймаута на весь запрос
+        }
+        install(io.ktor.client.plugins.HttpTimeout) {
+            socketTimeoutMillis = 30_000 // 30 сек без данных — разрыв
+            connectTimeoutMillis = 10_000 // 10 сек на подключение
+            requestTimeoutMillis = HttpTimeout.INFINITE_TIMEOUT_MS // без общего таймаута на запрос
+        }
+    }
 
     try {
         // получаем информацию о файле
@@ -70,15 +78,14 @@ suspend fun downloadFile(url: String, threadCount: Int) {
         val supportsResume = headResponse.headers[HttpHeaders.AcceptRanges]
             ?.contains("bytes", ignoreCase = true) == true
 
-        // рассчитываем чанки
-        val actualThreads = if (supportsResume) {
-            if (threadCount > fileSize / (1024 * 1024)) {
-                maxOf(1, (fileSize / (1024 * 1024)).toInt()) // 1Мб ограничение
-            } else {
-                threadCount
-            }
-        } else {
+        // если сервер не объявил поддержку Range только 1 поток
+        val actualThreads = if (!supportsResume) {
+            println("Сервер не поддерживает параллельную загрузку, используем 1 поток")
             1
+        } else if (threadCount > fileSize / (1024 * 1024)) { // рассчитываем чанки
+            maxOf(1, (fileSize / (1024 * 1024)).toInt())
+        } else {
+            threadCount
         }
 
         val chunks = calculateChunks(fileSize, actualThreads)
@@ -190,45 +197,83 @@ suspend fun downloadChunk(
     downloadedBytes: AtomicLong,
     progressTracker: ProgressTracker
 ) {
-    // 3 попытки загрузки чанка
     var attempts = 0
 
     while (attempts < 3) {
+        val previouslyDownloaded = progressTracker.getChunkDownloaded(chunk.id)
+        downloadedBytes.addAndGet(-previouslyDownloaded)
+        progressTracker.resetChunk(chunk.id)
+
         try {
+            val resumeFrom = chunk.start + previouslyDownloaded
+
             client.prepareGet(url) {
-                header(HttpHeaders.Range, "bytes=${chunk.start}-${chunk.end}")
-            }.execute() { response ->
-                if (response.status != HttpStatusCode.PartialContent) {
-                    error("Сервер не поддерживает докачку")
+                if (resumeFrom > chunk.start) {
+                    header(HttpHeaders.Range, "bytes=${resumeFrom}-${chunk.end}")
+                } else {
+                    header(HttpHeaders.Range, "bytes=${chunk.start}-${chunk.end}")
                 }
-
-                val channel = response.bodyAsChannel()
-                val buffer = ByteArray(64 * 1024)
-                var position = chunk.start
-
-                while (!channel.isClosedForRead) {
-                    val bytesRead = channel.readAvailable(buffer)
-                    if (bytesRead <= 0) break
-
-                    val byteBuffer = ByteBuffer.wrap(buffer, 0, bytesRead)
-                    while (byteBuffer.hasRemaining()) {
-                        fileChannel.write(byteBuffer, position)
+            }.execute() { response ->
+                when (response.status) {
+                    HttpStatusCode.PartialContent -> {
+                        writeResponseToFile(response, fileChannel, resumeFrom, downloadedBytes, progressTracker, chunk.id)
                     }
-                    position += bytesRead
-                    downloadedBytes.addAndGet(bytesRead.toLong())
-                    progressTracker.updateChunk(chunk.id, bytesRead.toLong())
+                    HttpStatusCode.OK -> {
+                        if (chunk.id != 0 || chunk.start != 0L) {
+                            error("Сервер не поддерживает Range-запросы, но запущена многопоточная загрузка")
+                        }
+                        writeResponseToFile(response, fileChannel, 0L, downloadedBytes, progressTracker, chunk.id)
+                    }
+                    else -> error("Неожиданный статус: ${response.status}")
                 }
             }
             return
-        }
-        catch (e: Exception) {
+        } catch (e: Exception) {
             attempts++
+            println("[DEBUG] Чанк ${chunk.id}: ошибка (попытка $attempts/3): ${e.message}")
             delay(1000L * attempts)
             if (attempts == 3) {
-                throw RuntimeException("Ошибка при загрузку чанка ${chunk.id}", e)
+                throw RuntimeException("Ошибка при загрузке чанка ${chunk.id}", e)
             }
         }
     }
+}
+
+private suspend fun writeResponseToFile(
+    response: HttpResponse,
+    fileChannel: FileChannel,
+    startPosition: Long,
+    downloadedBytes: AtomicLong,
+    progressTracker: ProgressTracker,
+    chunkId: Int
+) {
+    val channel = response.bodyAsChannel()
+    val buffer = ByteArray(64 * 1024)
+    var position = startPosition
+    var totalWritten = 0L
+
+    while (!channel.isClosedForRead) {
+        // имитация ошибки загрузки
+//        if (totalWritten > 1024 * 1024 && chunkId == 2) { // после 1 MB данных
+//            throw java.net.SocketTimeoutException("Имитация обрыва связи")
+//        }
+        val bytesRead = channel.readAvailable(buffer)
+        if (bytesRead <= 0) break
+
+        val byteBuffer = ByteBuffer.wrap(buffer, 0, bytesRead)
+        var writePosition = position
+        while (byteBuffer.hasRemaining()) {
+            val written = fileChannel.write(byteBuffer, writePosition)
+            writePosition += written
+        }
+
+        position += bytesRead
+        totalWritten += bytesRead
+        downloadedBytes.addAndGet(bytesRead.toLong())
+        progressTracker.updateChunk(chunkId, bytesRead.toLong())
+    }
+
+    println("[DEBUG] Чанк $chunkId: writeResponseToFile завершена, записано $totalWritten байт, финальная позиция $position")
 }
 
 // вспомогательные функции
